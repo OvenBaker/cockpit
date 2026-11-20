@@ -2,7 +2,7 @@
 """Account-scoped Claude state. Registry: Cockpit accounts/<name>.configdir.
 The env action is a private launcher interface; capture it, never log its output.
 """
-import argparse, json, os, pathlib, re, subprocess, sys, tempfile
+import argparse, json, os, pathlib, re, subprocess, sys, tempfile, time
 
 HOME = pathlib.Path.home()
 ACCOUNTS = pathlib.Path(os.environ.get('COCKPIT_ACCOUNTS_DIR', HOME / '.config/cockpit/accounts'))
@@ -19,18 +19,22 @@ def profiles():
         result[p.stem] = root
     return result
 
-def environment(account, session=''):
+def session_roots(roots, session):
+    return [(name, r) for name, r in roots.items()
+            if session and any((r / 'projects').glob(f'*/{session}.jsonl'))]
+
+def environment(account, session='', moving=False):
     roots = profiles()
     root = roots.get(account, PRIMARY)
     # Historical sessions stay in the mixed directory and retain legacy auth.
-    matches = [(name, r) for name, r in roots.items()
-               if session and any((r / 'projects').glob(f'*/{session}.jsonl'))]
+    matches = session_roots(roots, session)
     if len(matches) > 1:
         raise ValueError('Session exists in multiple account roots; resolve duplicate before resuming')
-    if matches:
+    # A session being moved resumes in the target root, where move() puts it.
+    if matches and not moving:
         source_name, source_root = matches[0]
         if source_name != 'default' and account != source_name:
-            raise ValueError(f'Session belongs to {source_name}; choose that account to resume')
+            raise ValueError(f'Session belongs to {source_name}; resume it there, or move it with cockpit-account')
         root = source_root
     env = {'CLAUDE_CONFIG_DIR': str(root) if root != PRIMARY else None, 'CLAUDE_CODE_OAUTH_TOKEN': None,
            'ANTHROPIC_API_KEY': None, 'ANTHROPIC_AUTH_TOKEN': None}
@@ -50,6 +54,62 @@ def environment(account, session=''):
         if not oauth.get('accessToken'):
             raise ValueError(f'{account} has no stored Claude login')
     return env
+
+def session_files(root, session):
+    """What Claude Code keeps for one session under a config root. The transcript comes last: until it
+    moves, the session still resolves to its old root, so an interrupted move can simply be run again."""
+    short = session[:8]
+    paths = [p for p in (root/'projects').glob(f'*/{session}') if p.is_dir()]
+    paths += [root/rel for rel in (f'file-history/{session}', f'session-env/{session}', f'uploads/{session}',
+                                   f'teams/session-{short}', f'tasks/session-{short}') if (root/rel).exists()]
+    paths += sorted((root/'todos').glob(f'{session}-*.json'))
+    return paths + list((root/'projects').glob(f'*/{session}.jsonl'))
+
+def running(root, session):
+    """Processes that still have the session open, from Claude Code's own registry (sessions/<pid>.json).
+    procStart must match the live process, so a stale record whose pid was reused does not count; nor does
+    a process that has exited but not yet been reaped."""
+    pids = []
+    for record in (root/'sessions').glob('*.json'):
+        try:
+            entry = json.loads(record.read_text())
+            if entry.get('sessionId') != session: continue
+            stat = pathlib.Path(f"/proc/{int(entry['pid'])}/stat").read_text()
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        fields = stat.rsplit(')', 1)[1].split()   # fields[0] is the state, fields[19] the start time
+        if fields[0] != 'Z' and fields[19] == str(entry.get('procStart')): pids.append(entry['pid'])
+    return pids
+
+def move(account, session, wait):
+    """Move a stopped session's files into the account's config root, so it resumes there."""
+    roots = profiles()
+    target = roots.get(account, PRIMARY)
+    sources = [root for _, root in session_roots(roots, session)]
+    if len(sources) > 1:
+        raise ValueError('Session exists in multiple account roots; resolve duplicate before moving')
+    if not sources or sources[0] == target:
+        return
+    source = sources[0]
+    deadline = time.monotonic() + wait
+    while running(source, session):
+        if time.monotonic() >= deadline:
+            raise ValueError('Session is still open in a running Claude; stop it before moving it')
+        time.sleep(0.2)
+    paths = session_files(source, session)
+    clashes = [str(target/p.relative_to(source)) for p in paths if os.path.lexists(target/p.relative_to(source))]
+    if clashes:
+        raise ValueError('Not moving: the destination already has ' + ', '.join(clashes))
+    slug = paths[-1].parent.name
+    for path in paths:
+        destination = target/path.relative_to(source)
+        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.rename(path, destination)
+    # An isolated root sees project memory through the same link sync() makes.
+    memory, link = PRIMARY/'projects'/slug/'memory', target/'projects'/slug/'memory'
+    if target != PRIMARY and memory.is_dir() and not os.path.lexists(link):
+        link.symlink_to(memory, target_is_directory=True)
+    print(f'claude-profile: moved session {session[:8]} to {target}')
 
 def sync(root):
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -96,9 +156,11 @@ def sync(root):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action', choices=['roots','check','env','sync','activate','exec'])
+    p.add_argument('action', choices=['roots','check','env','sync','activate','exec','move'])
     p.add_argument('--account', default='default')
     p.add_argument('--session', default='')
+    p.add_argument('--move', action='store_true', help='env: resolve as if the session were moved to --account')
+    p.add_argument('--wait', type=float, default=30, help='move: seconds to wait for the session to close')
     p.add_argument('args', nargs=argparse.REMAINDER)
     a=p.parse_args()
     # REMAINDER is for exec; options must precede action.
@@ -106,6 +168,9 @@ def main():
     if a.session and not re.fullmatch(r'[A-Za-z0-9_-]+',a.session): raise ValueError('Invalid session ID')
     if a.action=='roots':
         for name,root in profiles().items(): print(f'{name}\t{root}')
+    elif a.action=='move':
+        if not a.session: raise ValueError('move needs --session')
+        move(a.account,a.session,a.wait)
     elif a.action in ('sync', 'activate'):
         pending=ACCOUNTS / f'{a.account}.configdir.pending'
         root=profiles().get(a.account)
@@ -138,7 +203,7 @@ def main():
             for i,arg in enumerate(a.args[:-1]):
                 if arg in ('--resume','-r'): session=a.args[i+1]
         if session and not re.fullmatch(r'[A-Za-z0-9_-]+',session): raise ValueError('Resume requires an exact session ID')
-        env=environment(a.account,session)
+        env=environment(a.account,session,a.move)
         if a.action=='env':
             for key,value in env.items(): print(key if value is None else key+'='+value)
         elif a.action=='exec':

@@ -9,6 +9,11 @@
 # DIES (whatever the provider was mid-doing when respawned is gone, same as any respawn), and the resumed
 # session continues from the LAST COMPLETED TURN in its transcript — nothing is lost beyond that one turn.
 #
+# The session's files move with it: a session started on work2 lives in work2's config folder, and switching
+# it to default moves them into ~/.claude before the resume (see cockpit_respawn_resume). The move waits for
+# the old process to exit, and refuses — leaving the pane open with the reason — if anything else still has
+# the session open or the destination already holds its files.
+#
 # Validate FIRST, destroy LAST: every refusal below happens before any stamp or kill, so a refused switch
 # leaves the pane exactly as it was. v1 stays narrow — only a pane that already has a live session id
 # (i.e. not a pending/shell pane) is eligible; there's no session to `--resume` otherwise.
@@ -46,14 +51,14 @@ target=""; token=""
 if [[ "$name" != default ]]; then
   cockpit_account_name_ok "$name" \
     || { echo "cockpit-account: '$name' is not a valid account name ([A-Za-z0-9][A-Za-z0-9_-]{0,31})" >&2; exit 2; }
-  if ! cockpit_profile_env "$name" "$sid"; then
+  if ! cockpit_profile_env "$name" "$sid" move; then
     echo "cockpit-account: account '$name' — $(cockpit_account_reason "$name")" >&2
     exit 2
   fi
   target="$name"
 fi
 
-cockpit_profile_env "$target" "$sid" || exit 2
+cockpit_profile_env "$target" "$sid" move || exit 2
 
 cur=$($TMUX show -pqv -t "$pane" @account 2>/dev/null)
 if [[ "$target" == "$cur" ]]; then
@@ -71,5 +76,5 @@ fi
 $TMUX set -p -t "$pane" @account "$target"
 $TMUX set -p -t "$pane" @account_mark "$(cockpit_pane_account_mark "$target" "$agent")"
 
-cockpit_respawn_resume "$pane" "$target" || exit 1
+cockpit_respawn_resume "$pane" "$target" move || exit 1
 echo "cockpit-account: $pane switched to ${target:-default} and resumed ${sid:0:8}"

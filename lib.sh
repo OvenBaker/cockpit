@@ -247,8 +247,10 @@ cockpit_account_token() {
 
 # Resolve account authentication and transcript root together before touching a pane.
 # PROFILE_ENV is a tmux -e argv array; no credentials enter persistent pane metadata.
+# A non-empty $3 resolves the account's own root even when the session's files are elsewhere: the caller is
+# about to move them there (cockpit_respawn_resume with its move argument).
 cockpit_profile_env() {
-  local account="${1:-default}" sid="${2:-}" output line
+  local account="${1:-default}" sid="${2:-}" move="${3:-}" output line
   [[ -n "$account" ]] || account=default
   if [[ "$account" != default ]]; then
     cockpit_account_name_ok "$account" || { echo "account name '$account' is not [A-Za-z0-9][A-Za-z0-9_-]{0,31}" >&2; return 1; }
@@ -256,7 +258,7 @@ cockpit_profile_env() {
       cockpit_account_token "$account" >/dev/null || return 1
     fi
   fi
-  output=$("$COCKPIT_PROFILE_TOOL" --account "$account" --session "$sid" env) || return 1
+  output=$("$COCKPIT_PROFILE_TOOL" --account "$account" --session "$sid" ${move:+--move} env) || return 1
   PROFILE_ENV=(); PROFILE_UNSET=(); PROFILE_LEGACY_AUTH=0
   while IFS= read -r line; do
     if [[ "$line" == *=* ]]; then PROFILE_ENV+=(-e "$line"); else PROFILE_UNSET+=("$line"); fi
@@ -1256,8 +1258,14 @@ agent_resume_inner() {
 # @badge "starting") and then the same transient "rebooting" badge on top. Never touches @account/
 # @account_mark itself — stamping the BINDING is the caller's job (cockpit-account does it before calling
 # this; cockpit-restart never changes it at all).
+#
+# A non-empty $3 (cockpit-account) also MOVES a claude session's files into the account's own config folder,
+# so a session started on one account can carry on under another. The move cannot happen before the kill —
+# the old process is still writing — so it runs first thing in the new pane: `claude-profile move` waits for
+# Claude's process registry to show the old process gone, then renames the files across. If it refuses, the
+# pane stays open showing why, with nothing moved and nothing resumed.
 cockpit_respawn_resume() {
-  local pane="$1" account="${2:-}" tmux=${COCKPIT_TMUX:-"tmux -L cockpit"} TAB=$'\t' NIL='<nil>'
+  local pane="$1" account="${2:-}" move="${3:-}" tmux=${COCKPIT_TMUX:-"tmux -L cockpit"} TAB=$'\t' NIL='<nil>'
   local agent sid cwd label orb tok=""
   IFS="$TAB" read -r agent sid cwd label orb < <($tmux display -p -t "$pane" \
     -F "#{?@agent,#{@agent},$NIL}${TAB}#{?@session_id,#{@session_id},$NIL}${TAB}#{?@cwd,#{@cwd},$NIL}${TAB}#{?@label,#{@label},$NIL}${TAB}#{?@orb_server_file,#{@orb_server_file},$NIL}" 2>/dev/null)
@@ -1276,13 +1284,18 @@ cockpit_respawn_resume() {
   fi
 
   if [[ "$agent" == claude ]]; then
-    if ! cockpit_profile_env "$account" "$sid"; then
+    if ! cockpit_profile_env "$account" "$sid" "$move"; then
       echo "cockpit_respawn_resume: account '$account' — $(cockpit_account_reason "$account")" >&2
       return 1
     fi
   fi
 
-  local cmd; cmd=$(cockpit_keep_pane_on_failure "$(agent_resume_inner "$agent" "$sid" "$cwd" "$label" "$orb")")
+  local inner; inner=$(agent_resume_inner "$agent" "$sid" "$cwd" "$label" "$orb")
+  if [[ "$agent" == claude && -n "$move" ]]; then
+    inner="$(printf 'COCKPIT_ACCOUNTS_DIR=%q %q --account %q --session %q move && ' \
+      "$COCKPIT_ACCOUNTS_DIR" "$COCKPIT_PROFILE_TOOL" "${account:-default}" "$sid")$inner"
+  fi
+  local cmd; cmd=$(cockpit_keep_pane_on_failure "$inner")
   if [[ "$agent" == claude ]]; then
     $tmux respawn-pane -k -t "$pane" "${PROFILE_ENV[@]}" "bash -lc $(printf %q "$(cockpit_profile_command "$cmd" "$agent")")" 2>/dev/null \
       || { echo "cockpit_respawn_resume: respawn failed" >&2; return 1; }

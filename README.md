@@ -315,11 +315,20 @@ Stage the registry as `<name>.configdir.pending` until login is complete; rename
 `.configdir` to switch new launches. Prefer `claude-profile --account work2 activate`: it verifies a full-scope login on a different account before promoting the pending registry. Until activated, legacy token launching continues.
 A registered directory without a login refuses new launches.
 
-Existing sessions in `~/.claude/projects` resume there using the legacy account token.
-Do not move live transcripts. Resume an isolated session on its owning account; crossing
-accounts is refused until a deliberate migration transfers its associated state. Cockpit
-and Santa discover both roots, while Stele labels only the isolated root by its account.
-`bclaude --resume <session>` follows this same rule; new native children inherit the root.
+Restore, the session picker and `bclaude --resume <session>` resume a session where its files
+are: an isolated session only on its own account, and a session in `~/.claude/projects` on any
+account (a named account then uses its legacy token). New native children inherit the root.
+Cockpit and Santa discover both roots, while Stele labels only the isolated root by its account.
+
+Switching a pane with `cockpit-account` (the `/account` command) moves the session instead, so
+it lives with the account it now runs on. The respawned pane first runs `claude-profile move`:
+it waits until Claude's process registry (`sessions/<pid>.json`) shows the old process has
+exited, then renames the transcript, its subagent and tool-result folder, file history,
+session environment, uploads and team folders into the new account's directory, and resumes
+there. It refuses, moving nothing and leaving the pane open with the reason, while another
+process still has the session open or when the destination already holds any of those files.
+The transcript moves last, so an interrupted move can be run again. Never move a transcript by
+hand while its session is running.
 
 Remote Control requires a full login; inference-only legacy tokens disable Remote Control.
 The legacy token files remain needed for old sessions and any quota reader using them.

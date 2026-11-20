@@ -53,4 +53,37 @@ class Profiles(unittest.TestCase):
   self.assertFalse((self.beta/'projects/project/old.jsonl').exists())
   self.assertEqual(json.loads((self.beta/'plugins/installed_plugins.json').read_text())['installPath'],str(self.beta/'plugins/cache/plugin'))
   self.assertEqual(json.loads((self.beta/'.credentials.json').read_text())['claudeAiOauth']['accessToken'],'fixture-only')
+ def beta_session(self,sid):
+  files=[f'projects/project/{sid}.jsonl',f'projects/project/{sid}/subagents/agent-1.jsonl',f'file-history/{sid}/edit@v1',
+         f'session-env/{sid}/hook.sh',f'uploads/{sid}/image.jpg',f'teams/session-{sid[:8]}/config.json']
+  for rel in files:(self.beta/rel).parent.mkdir(parents=True,exist_ok=True);(self.beta/rel).write_text(rel)
+  (self.beta/f'tasks/session-{sid[:8]}').mkdir(parents=True)
+  return files+[f'tasks/session-{sid[:8]}']
+ def test_move_carries_the_session_between_roots(self):
+  self.login();sid='abcdef12-move';files=self.beta_session(sid);alpha=self.home/'.claude'
+  self.assertNotEqual(self.run_tool('--session',sid,'env').returncode,0)
+  r=self.run_tool('--session',sid,'--move','env');self.assertEqual(r.returncode,0,r.stderr);self.assertIn('CLAUDE_CONFIG_DIR\n',r.stdout)
+  r=self.run_tool('--session',sid,'--wait','0','move');self.assertEqual(r.returncode,0,r.stderr)
+  for rel in files:self.assertTrue((alpha/rel).exists(),rel);self.assertFalse((self.beta/rel).exists(),rel)
+  self.assertEqual((alpha/files[0]).read_text(),files[0])
+  r=self.run_tool('--session',sid,'env');self.assertEqual(r.returncode,0,r.stderr)
+  self.assertEqual(self.run_tool('--session',sid,'move').returncode,0)
+  memory=alpha/'projects/project/memory';memory.mkdir()
+  r=self.run_tool('--account','work2','--session',sid,'move');self.assertEqual(r.returncode,0,r.stderr)
+  for rel in files:self.assertTrue((self.beta/rel).exists(),rel);self.assertFalse((alpha/rel).exists(),rel)
+  self.assertEqual((self.beta/'projects/project/memory').resolve(),memory)
+  r=self.run_tool('--account','work2','--session',sid,'env');self.assertIn('CLAUDE_CONFIG_DIR='+str(self.beta),r.stdout)
+ def test_move_refuses_an_open_session_or_a_clash_and_moves_nothing(self):
+  self.login();sid='fedcba98-open';files=self.beta_session(sid);alpha=self.home/'.claude'
+  holder=subprocess.Popen(['sleep','30']);self.addCleanup(holder.kill)
+  start=pathlib.Path(f'/proc/{holder.pid}/stat').read_text().rsplit(')',1)[1].split()[19]
+  (self.beta/'sessions').mkdir();(self.beta/f'sessions/{holder.pid}.json').write_text(json.dumps({'pid':holder.pid,'sessionId':sid,'procStart':start}))
+  r=self.run_tool('--session',sid,'--wait','0.3','move');self.assertNotEqual(r.returncode,0);self.assertIn('still open',r.stderr)
+  holder.kill();holder.wait()
+  clash=alpha/f'file-history/{sid}';clash.mkdir(parents=True)
+  r=self.run_tool('--session',sid,'--wait','0','move');self.assertNotEqual(r.returncode,0);self.assertIn(str(clash),r.stderr)
+  for rel in files:self.assertTrue((self.beta/rel).exists(),rel)
+  clash.rmdir()
+  r=self.run_tool('--session',sid,'--wait','0','move');self.assertEqual(r.returncode,0,r.stderr)
+  for rel in files:self.assertTrue((alpha/rel).exists(),rel)
 if __name__=='__main__':unittest.main()
