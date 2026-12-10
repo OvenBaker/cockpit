@@ -59,7 +59,7 @@ retarget_pane() {
     if cockpit_profile_env "$acct" "$id"; then
       eargs=("${PROFILE_ENV[@]}")
     else
-      say "cockpit: pane is bound to Claude account '$acct', which no longer resolves — not retargeting"
+      say "cockpit: not retargeting — account '${acct:-default}': $(cockpit_account_reason "$acct" "$id")"
       sleep 2; return 1
     fi
   fi

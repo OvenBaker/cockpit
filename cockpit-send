@@ -177,9 +177,9 @@ if [[ -n "$account" ]]; then
     fi
   elif ! cockpit_profile_env "$account" "$id"; then
     if [[ "$account_source" == lookup ]]; then
-      echo "cockpit-send: $id previously ran on account '$account', which no longer resolves: $(cockpit_account_reason "$account")" >&2
+      echo "cockpit-send: $id previously ran on account '$account', which no longer resolves: $(cockpit_account_reason "$account" "$id")" >&2
     else
-      echo "cockpit-send: --account '$account': $(cockpit_account_reason "$account")" >&2
+      echo "cockpit-send: --account '$account': $(cockpit_account_reason "$account" "$id")" >&2
     fi
     echo "cockpit-send: refusing to resume — an unset CLAUDE_CODE_OAUTH_TOKEN is read as 'use the primary account'" >&2
     log "ABORT: account '$account' ($account_source) did not resolve"; exit 2

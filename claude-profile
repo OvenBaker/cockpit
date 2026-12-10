@@ -29,7 +29,9 @@ def environment(account, session='', moving=False):
     # Historical sessions stay in the mixed directory and retain legacy auth.
     matches = session_roots(roots, session)
     if len(matches) > 1:
-        raise ValueError('Session exists in multiple account roots; resolve duplicate before resuming')
+        copies = ', '.join(str(p) for _, r in matches for p in (r/'projects').glob(f'*/{session}.jsonl'))
+        raise ValueError(f'Session has a transcript in more than one account folder: {copies}. '
+                         'Keep the one it continued in (normally the largest) and move the other out of projects/')
     # A session being moved resumes in the target root, where move() puts it.
     if matches and not moving:
         source_name, source_root = matches[0]
@@ -65,37 +67,48 @@ def session_files(root, session):
     paths += sorted((root/'todos').glob(f'{session}-*.json'))
     return paths + list((root/'projects').glob(f'*/{session}.jsonl'))
 
-def running(root, session):
-    """Processes that still have the session open, from Claude Code's own registry (sessions/<pid>.json).
-    procStart must match the live process, so a stale record whose pid was reused does not count; nor does
-    a process that has exited but not yet been reaped."""
-    pids = []
+def alive(pid, start):
+    """The process is still there, and is the same one: a reused pid has a different start time. One that has
+    exited but not yet been reaped does not count."""
+    try: fields = pathlib.Path(f'/proc/{int(pid)}/stat').read_text().rsplit(')', 1)[1].split()
+    except (OSError, ValueError): return False
+    return fields[0] != 'Z' and fields[19] == str(start)
+
+def holders(root, session):
+    """(pid, start time) of live processes with the session open, from Claude Code's own registry
+    (sessions/<pid>.json)."""
+    found = set()
     for record in (root/'sessions').glob('*.json'):
         try:
             entry = json.loads(record.read_text())
-            if entry.get('sessionId') != session: continue
-            stat = pathlib.Path(f"/proc/{int(entry['pid'])}/stat").read_text()
-        except (OSError, ValueError, KeyError, TypeError):
+            if entry.get('sessionId') == session and alive(entry['pid'], entry['procStart']):
+                found.add((str(entry['pid']), str(entry['procStart'])))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
-        fields = stat.rsplit(')', 1)[1].split()   # fields[0] is the state, fields[19] the start time
-        if fields[0] != 'Z' and fields[19] == str(entry.get('procStart')): pids.append(entry['pid'])
-    return pids
+    return found
 
-def move(account, session, wait):
-    """Move a stopped session's files into the account's config root, so it resumes there."""
+def move(account, session, wait, known=()):
+    """Move a stopped session's files into the account's config root, so it resumes there.
+
+    Claude Code deletes its registry record as soon as it is hung up, but goes on writing to the transcript
+    for a second or two. So wait for the PROCESS to exit, never for the record to go: `known` is what the
+    caller read from the registry before the hang-up. Moving early leaves a second copy of the session
+    behind, which then refuses to resume."""
     roots = profiles()
     target = roots.get(account, PRIMARY)
     sources = [root for _, root in session_roots(roots, session)]
     if len(sources) > 1:
-        raise ValueError('Session exists in multiple account roots; resolve duplicate before moving')
+        raise ValueError('Session has a transcript in more than one account folder; set the stale copy aside first')
     if not sources or sources[0] == target:
         return
     source = sources[0]
     deadline = time.monotonic() + wait
-    while running(source, session):
+    held = set(known) | holders(source, session)
+    while any(alive(*h) for h in held):
         if time.monotonic() >= deadline:
             raise ValueError('Session is still open in a running Claude; stop it before moving it')
         time.sleep(0.2)
+        held |= holders(source, session)
     paths = session_files(source, session)
     clashes = [str(target/p.relative_to(source)) for p in paths if os.path.lexists(target/p.relative_to(source))]
     if clashes:
@@ -156,10 +169,12 @@ def sync(root):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action', choices=['roots','check','env','sync','activate','exec','move'])
+    p.add_argument('action', choices=['roots','check','env','sync','activate','exec','holders','move'])
     p.add_argument('--account', default='default')
     p.add_argument('--session', default='')
     p.add_argument('--move', action='store_true', help='env: resolve as if the session were moved to --account')
+    p.add_argument('--holder', action='append', default=[], metavar='PID:START',
+                   help='move: a process to wait for, as printed by holders before it was hung up')
     p.add_argument('--wait', type=float, default=30, help='move: seconds to wait for the session to close')
     p.add_argument('args', nargs=argparse.REMAINDER)
     a=p.parse_args()
@@ -170,7 +185,11 @@ def main():
         for name,root in profiles().items(): print(f'{name}\t{root}')
     elif a.action=='move':
         if not a.session: raise ValueError('move needs --session')
-        move(a.account,a.session,a.wait)
+        if any(not re.fullmatch(r'\d+:\d+',h) for h in a.holder): raise ValueError('--holder must be PID:START')
+        move(a.account,a.session,a.wait,[tuple(h.split(':')) for h in a.holder])
+    elif a.action=='holders':
+        for root in profiles().values():
+            for pid,start in sorted(holders(root,a.session)) if a.session else []: print(f'{pid}:{start}')
     elif a.action in ('sync', 'activate'):
         pending=ACCOUNTS / f'{a.account}.configdir.pending'
         root=profiles().get(a.account)

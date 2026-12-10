@@ -10,13 +10,15 @@ printf '%s\n' '{"claudeAiOauth":{"accessToken":"fixture-only"}}' > "$T/beta/.cre
 cat > "$T/bin/claude" <<'EOF'
 #!/usr/bin/env bash
 python3 -c 'import os,json; print(json.dumps({k:os.getenv(k) for k in ["CLAUDE_CONFIG_DIR","CLAUDE_CODE_OAUTH_TOKEN"]}))' >> "$PROFILE_RESULT"
-# A resumed session registers itself the way Claude Code does, and still writes to its transcript for a
-# second after the hang-up, so a move that did not wait for it would leave that write behind.
+# A resumed session behaves as Claude Code was measured to (2.1.341): it registers itself, deletes that record
+# the moment it is hung up, and only then writes the end of its transcript, creating the file if it is gone.
+# So a move that trusts the record leaves a second copy of the session behind.
 sid=""; prev=""; for a in "$@"; do [[ "$prev" == --resume ]] && sid="$a"; prev="$a"; done
 if [[ -n "$sid" ]]; then
   root="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"; mkdir -p "$root/sessions"
   printf '{"pid":%d,"sessionId":"%s","procStart":"%s"}\n' $$ "$sid" "$(awk '{print $22}' /proc/$$/stat)" > "$root/sessions/$$.json"
-  trap 'sleep 1; for f in "$root"/projects/*/"$sid".jsonl; do echo "{\"shutdown\":$$}" >> "$f"; done; exit 0' HUP
+  transcript="$(compgen -G "$root/projects/*/$sid.jsonl")"
+  trap 'rm -f "$root/sessions/$$.json"; sleep 2; mkdir -p "${transcript%/*}"; echo "{\"shutdown\":$$}" >> "$transcript"; exit 0' HUP
 fi
 sleep 60 & wait $!
 EOF
@@ -68,3 +70,10 @@ assert (p/'.claude/file-history'/sid/'edit@v1').is_file() and not (p/'beta/file-
 print('PASS: switching to default waits for the old process, moves the session into ~/.claude and resumes it there')
 PY2
 
+# A session with a transcript in both folders is refused, and the pane says which files, not "account \"\"".
+mkdir -p "$T/beta/projects/$enc"; echo '{}' > "$T/beta/projects/$enc/$sid.jsonl"
+reason=$("${E[@]}" bash -c 'source "$1/lib.sh"; cockpit_account_reason "" "$2"' _ "$CK" "$sid" || true)
+shown=$("${E[@]}" bash -c 'source "$1/lib.sh"; cmd=$(cockpit_account_refuse_cmd "" "$2"); bash -c "${cmd%%; rc=*}"' _ "$CK" "$reason" || true)
+[[ "$shown" == *'account "default"'* && "$shown" == *"$T/beta/projects/$enc/$sid.jsonl"* && "$shown" == *cockpit-restart* ]] \
+  || { echo "FAIL: duplicate refusal does not explain itself: $shown"; exit 1; }
+echo 'PASS: a duplicated session is refused with the files named'

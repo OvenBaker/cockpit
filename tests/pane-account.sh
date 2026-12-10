@@ -229,9 +229,9 @@ chk "restore: exactly the two resolvable panes started the provider — the refu
 sleep 0.5
 $TMUX capture-pane -p -t "$pb" > "$T/out/refusal" 2>/dev/null
 chk "restore: the refusing pane says WHY, on screen, naming the account" \
-    "grep -q 'bound to Claude account' '$T/out/refusal' && grep -q 'gone' '$T/out/refusal'"
+    "grep -q 'not started on Claude account' '$T/out/refusal' && grep -q 'gone' '$T/out/refusal'"
 chk "restore: the refusing pane refuses the DEFAULT account explicitly" \
-    "grep -q 'DEFAULT account' '$T/out/refusal'"
+    "grep -q 'Not falling back to the default account' '$T/out/refusal'"
 chk "restore: the refusing pane is still alive (the workspace survives)" \
     "[[ -n \"\$($TMUX list-panes -s -t '$SESS' -F '#{pane_id}' | grep -Fx '$pb')\" ]]"
 

@@ -278,12 +278,15 @@ cockpit_profile_command() {
   printf '%s' "$command"
 }
 
+# With a session id as $2, also checks that THIS session can resume there — the account can be fine while the
+# session is not (files in another account's folder, or in two).
 cockpit_account_check() {
-  if [[ "${1:-default}" != default && ! -f "$COCKPIT_ACCOUNTS_DIR/$1.configdir" ]]; then
-    cockpit_account_token "$1" >/dev/null
-  else
-    "$COCKPIT_PROFILE_TOOL" --account "${1:-default}" check
+  local name="${1:-default}" sid="${2:-}"
+  if [[ "$name" != default && ! -f "$COCKPIT_ACCOUNTS_DIR/$name.configdir" ]]; then
+    cockpit_account_token "$name" >/dev/null || return 1
+    [[ -n "$sid" ]] || return 0
   fi
+  "$COCKPIT_PROFILE_TOOL" --account "$name" --session "$sid" check
 }
 # The poller resolves every pane's transcript, and each lookup asked claude-profile (a ~60 ms Python start) for
 # the account roots: with ~60 Claude panes that was most of a CPU core on a two-second cycle. A long-running
@@ -301,8 +304,9 @@ cockpit_project_roots() {
 }
 
 # The refusal reason alone, as a VALUE, for callers that must prefix it or show it inside a pane rather than
-# let it land on their own stderr. Prints nothing and returns 1 when the account actually resolves.
-cockpit_account_reason() { cockpit_account_check "$1" >/dev/null 2>&1 && return 1; cockpit_account_check "$1" 2>&1 >/dev/null; }
+# let it land on their own stderr. Prints nothing and returns 1 when the account (and session, if given)
+# actually resolves.
+cockpit_account_reason() { cockpit_account_check "$@" >/dev/null 2>&1 && return 1; cockpit_account_check "$@" 2>&1 >/dev/null; }
 
 # Every account that currently RESOLVES, one name per line, sorted. Only valid ones are listed: an entry the
 # operator cannot actually launch on is worse than no entry, because the chooser would offer a key that then
@@ -331,8 +335,12 @@ cockpit_accounts_broken() {
 # exists to protect, and nothing on screen would say so. Wrapped in cockpit_keep_pane_on_failure so the pane
 # (and therefore the workspace, and therefore the layout row) survives to be read and fixed.
 cockpit_account_refuse_cmd() {   # account-name  reason → inner command
-  local name="$1" reason="$2" msg
-  printf -v msg '\033[31mcockpit: this pane is bound to Claude account "%s", which no longer resolves:\033[0m\n  %s\nRefusing to start it on the DEFAULT account — that would bill the subscription this\nbinding exists to protect, with nothing on screen to say so.\nFix the token file, then re-run: cockpit --restore\n' "$name" "$reason"
+  local name="${1:-default}" reason="$2" msg why=""
+  [[ "$name" == default ]] || why=$'Not falling back to the default account: that would bill the wrong subscription.\n'
+  # The blank lines are for tmux: a restore prints this while panes are still being resized, and every line
+  # that comes to wrap pushes one row off the top — which would be the headline.
+  printf -v msg '\n\n\n\n\033[31mcockpit: not started on Claude account "%s":\033[0m\n  %s\n%sOnce fixed, resume it here: %s/cockpit-restart $TMUX_PANE\n' \
+    "$name" "$reason" "$why" "$(dirname "${COCKPIT_PROFILE_TOOL/#$HOME/\~}")"
   # `(exit 78)` and NOT a bare `exit 78`: a bare exit ends the `bash -lc` shell right there, so the keep-pane
   # wrapper appended after it never runs and tmux closes the pane — taking the workspace with it when it was
   # the last one. The subshell sets $? without leaving the shell, which is what the wrapper reads.
@@ -1262,8 +1270,9 @@ agent_resume_inner() {
 # A non-empty $3 (cockpit-account) also MOVES a claude session's files into the account's own config folder,
 # so a session started on one account can carry on under another. The move cannot happen before the kill —
 # the old process is still writing — so it runs first thing in the new pane: `claude-profile move` waits for
-# Claude's process registry to show the old process gone, then renames the files across. If it refuses, the
-# pane stays open showing why, with nothing moved and nothing resumed.
+# the old process to exit, then renames the files across. Which process that is has to be read here, BEFORE
+# the kill: Claude drops its registry record the moment it is hung up, a second or two before its last write.
+# If the move refuses, the pane stays open showing why, with nothing moved and nothing resumed.
 cockpit_respawn_resume() {
   local pane="$1" account="${2:-}" move="${3:-}" tmux=${COCKPIT_TMUX:-"tmux -L cockpit"} TAB=$'\t' NIL='<nil>'
   local agent sid cwd label orb tok=""
@@ -1285,15 +1294,17 @@ cockpit_respawn_resume() {
 
   if [[ "$agent" == claude ]]; then
     if ! cockpit_profile_env "$account" "$sid" "$move"; then
-      echo "cockpit_respawn_resume: account '$account' — $(cockpit_account_reason "$account")" >&2
+      echo "cockpit_respawn_resume: account '${account:-default}' — $(cockpit_account_reason "$account" "$sid")" >&2
       return 1
     fi
   fi
 
   local inner; inner=$(agent_resume_inner "$agent" "$sid" "$cwd" "$label" "$orb")
   if [[ "$agent" == claude && -n "$move" ]]; then
-    inner="$(printf 'COCKPIT_ACCOUNTS_DIR=%q %q --account %q --session %q move && ' \
-      "$COCKPIT_ACCOUNTS_DIR" "$COCKPIT_PROFILE_TOOL" "${account:-default}" "$sid")$inner"
+    local holder held=""
+    for holder in $("$COCKPIT_PROFILE_TOOL" --session "$sid" holders); do held+=" --holder $holder"; done
+    inner="$(printf 'COCKPIT_ACCOUNTS_DIR=%q %q --account %q --session %q%s move && ' \
+      "$COCKPIT_ACCOUNTS_DIR" "$COCKPIT_PROFILE_TOOL" "${account:-default}" "$sid" "$held")$inner"
   fi
   local cmd; cmd=$(cockpit_keep_pane_on_failure "$inner")
   if [[ "$agent" == claude ]]; then

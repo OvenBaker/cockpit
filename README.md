@@ -322,12 +322,14 @@ Cockpit and Santa discover both roots, while Stele labels only the isolated root
 
 Switching a pane with `cockpit-account` (the `/account` command) moves the session instead, so
 it lives with the account it now runs on. The respawned pane first runs `claude-profile move`:
-it waits until Claude's process registry (`sessions/<pid>.json`) shows the old process has
-exited, then renames the transcript, its subagent and tool-result folder, file history,
+it waits for the old process to exit, then renames the transcript, its subagent and tool-result folder, file history,
 session environment, uploads and team folders into the new account's directory, and resumes
 there. It refuses, moving nothing and leaving the pane open with the reason, while another
 process still has the session open or when the destination already holds any of those files.
-The transcript moves last, so an interrupted move can be run again. Never move a transcript by
+Cockpit reads which process that is from Claude's registry (`sessions/<pid>.json`) before the
+respawn, because Claude deletes the record as soon as it is hung up and keeps writing to the
+transcript for a second or two after. The transcript moves last, so an interrupted move can be
+run again. Never move a transcript by
 hand while its session is running.
 
 Remote Control requires a full login; inference-only legacy tokens disable Remote Control.
